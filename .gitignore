@@ -1,0 +1,6 @@
+*.img
+*.dmg
+*.ipsw
+*.iso
+*.qcow2
+__pycache__/

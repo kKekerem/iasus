@@ -1,0 +1,44 @@
+--- a/WhateverXe/kern_tgl_push_wait.hpp
++++ b/WhateverXe/kern_tgl_push_wait.hpp
+@@ -21,6 +21,17 @@
+ };
+ // Memory and the native getStamps leaf are boundaries; the same layout reader
+ // is exercised by CPU fixtures with an address-space adapter.
++inline bool full(const Snapshot&s){return ((s.pushed+1)&(Slots-1))==s.retired;}
++
++// Full or unreadable queues retain the complete native-layout observation.
++template<class Memory> bool hasEntrySpace(Memory &m,uintptr_t scheduler,uintptr_t context) {
++ uintptr_t state{};int32_t index{};Snapshot s;
++ return m.read(context+0xB8,state)&&m.read(state+0x20,index)&&index>=0&&index<64&&
++    m.read(scheduler+0xAA0+uintptr_t(index)*8,s.queue)&&
++    m.read(s.queue+0x4000,s.retired)&&m.read(s.queue+0x4048,s.pushed)&&
++    s.retired<Slots&&s.pushed<Slots&&!full(s);
++}
++
+ template<class Memory> bool capture(Memory &m,uintptr_t scheduler,uintptr_t context,Snapshot &s) {
+  uintptr_t state{},owner{},task{},streamOwner{},streamScheduler{};int32_t index{};uint8_t engine{};
+  if(!m.read(context+0xB8,state)||!m.read(state+0x20,index)||index<0||index>=64 ||
+@@ -47,7 +58,6 @@
+  }
+  return true;
+ }
+-inline bool full(const Snapshot&s){return ((s.pushed+1)&(Slots-1))==s.retired;}
+ inline bool forward(uint32_t before,uint32_t after){return int32_t(after-before)>0;}
+ inline bool reached(uint32_t value,uint32_t target){return int32_t(value-target)>=0;}
+ enum Progress:uint32_t {Own=1,Dependency=2,Retired=4};
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -16927,8 +16927,11 @@
+             thread_block(THREAD_CONTINUE_NULL);
+         }
+     } ops {{callbackXE->tglPushGetStamps},reinterpret_cast<uintptr_t>(scheduler),reinterpret_cast<uintptr_t>(context)};
+-    const auto result=TGLPushWait::wait(ops);
+-    if(result.decision==TGLPushWait::Decision::NoProgress)return false;
++    // The native scheduler still checks capacity and owns all enqueue operations.
++    if (!TGLPushWait::hasEntrySpace(ops.memory,ops.scheduler,ops.context)) {
++        const auto result=TGLPushWait::wait(ops);
++        if(result.decision==TGLPushWait::Decision::NoProgress)return false;
++    }
+     return FunctionCast(wrapTGLSchedulerPush,callbackXE->orgTGLSchedulerPush)(scheduler,context,start,end,first,last);
+ }
+ 

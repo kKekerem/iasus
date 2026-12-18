@@ -1,0 +1,110 @@
+diff --git a/kernel/HybridPM/HybridPM.cpp b/kernel/HybridPM/HybridPM.cpp
+--- a/kernel/HybridPM/HybridPM.cpp
++++ b/kernel/HybridPM/HybridPM.cpp
+@@ -70,6 +70,8 @@
+ static inline uint64_t rdmsrOrZero(uint32_t m) { uint64_t v = 0; rdmsrSafe(m, v); return v; }
+ 
+ static int enabled, hwpOn = 1, autonomous = 0, eppOverride = -1, eetOff = -1, route, applied;
++static bool asusPackageHwp;
++static unsigned asusHwpWrites, asusHwpPackageMax, asusHwpPackageMode;
+ static uint8_t coreType[MaxCpus];   // CPUID 0x1A EAX[31:24]: 0x40 Core, 0x20 Atom; 0 = not seen yet
+ static mach_vm_address_t orgSetRatio;
+ static uint32_t cpuModel;
+@@ -142,6 +144,39 @@
+ }
+ 
+ // ─── HWP request ─────────────────────────────────────────────────────────────────────────────────────────────────
++static uint64_t asusHwpRequest(uint64_t request, uint64_t package, bool usePackage,
++                               uint32_t highest, uint32_t scale) {
++    constexpr uint64_t maxValid = 1ULL << 62;
++    constexpr uint64_t desiredValid = 1ULL << 61;
++    constexpr uint64_t minValid = 1ULL << 63;
++    constexpr uint64_t maxMask = 0xFF00ULL;
++    constexpr uint64_t desiredMask = 0xFF0000ULL;
++
++    const uint32_t localMax = (request >> 8) & 0xFF;
++    const bool inheritedMax = usePackage && !(request & maxValid);
++    // An independently set package maximum remains authoritative.
++    if (inheritedMax && localMax != ((package >> 8) & 0xFF)) return request;
++    if (!localMax || localMax >= highest) return request;
++    const uint32_t minimum = ((usePackage && !(request & minValid)) ? package : request) & 0xFF;
++    const uint32_t convertedMax = (localMax * 100000 + scale / 2) / scale;
++    const uint32_t maximum = convertedMax < highest ? convertedMax : highest;
++    if (maximum < minimum || maximum == localMax) return request;
++
++    uint64_t result = (request & ~maxMask) | (static_cast<uint64_t>(maximum) << 8);
++    if (inheritedMax) result |= maxValid;
++
++    const uint32_t localDesired = (request >> 16) & 0xFF;
++    const bool inheritedDesired = usePackage && !(request & desiredValid);
++    if (localDesired && (!inheritedDesired || localDesired == ((package >> 16) & 0xFF))) {
++        uint32_t desired = (localDesired * 100000 + scale / 2) / scale;
++        if (desired > maximum) desired = maximum;
++        if (desired < minimum) desired = minimum;
++        result = (result & ~desiredMask) | (static_cast<uint64_t>(desired) << 16);
++        if (inheritedDesired) result |= desiredValid;
++    }
++    return result;
++}
++
+ static uint64_t setRatio(uint64_t ratio, uint64_t a1, uint64_t a2, uint64_t a3) {   // Apple uses only edi
+ 	const uint64_t r = FunctionCast(setRatio, orgSetRatio)(ratio, a1, a2, a3);
+ 	if (!enabled || !(rdmsrOrZero(0x770) & 1)) return r;
+@@ -150,7 +185,28 @@
+ 	if (!coreType[cpu]) coreType[cpu] = (uint8_t)(cpuidEax(0x1A) >> 24);
+ 	uint64_t v = 0;
+ 	if (!rdmsrSafe(0x774, v)) return r;
+-	if (v & (1ULL << 42)) return r;   // package-level control: not used by XCPM on these CPUs
++	constexpr uint64_t packageControl = 1ULL << 42;
++	if (asusPackageHwp && cpuModel == 0x9A && coreType[cpu] == 0x40 &&
++	    hwpOn && !autonomous && eppOverride < 0) {
++		const uint32_t features = cpuidEax(6);
++		constexpr uint32_t required = (1U << 11) | (1U << 17);
++		if ((features & required) != required) return r;
++		uint64_t polarity = 0;
++		if ((features & (1U << 22)) && !rdmsrSafe(0x776, polarity)) return r;
++		const bool usePackage = bool(v & packageControl) != bool(polarity & 1);
++		uint64_t package = 0, capabilities = 0;
++		if (usePackage && !rdmsrSafe(0x772, package)) return r;
++		if (!rdmsrSafe(0x771, capabilities)) return r;
++		__atomic_store_n(&asusHwpPackageMode, usePackage, __ATOMIC_RELAXED);
++		__atomic_store_n(&asusHwpPackageMax, (package >> 8) & 0xFF, __ATOMIC_RELAXED);
++		const uint64_t next = asusHwpRequest(v, package, usePackage, capabilities & 0xFF, pScale);
++		if (next != v) {
++			wrmsr64(0x774, next);
++			__atomic_fetch_add(&asusHwpWrites, 1U, __ATOMIC_RELAXED);
++		}
++		return r;
++	}
++	if (v & packageControl) return r;
+ 	uint64_t nv = v;
+ 	const uint32_t scale = coreType[cpu] == 0x40 ? pScale : coreType[cpu] == 0x20 ? eScale : 0;
+ 	if (hwpOn && scale) {
+@@ -277,6 +333,9 @@
+ SYSCTL_INT(_debug_hybridpm, OID_AUTO, autonomous, CTLFLAG_RW, &autonomous, 0, "1 = desired 0, the hardware picks the clock");
+ SYSCTL_INT(_debug_hybridpm, OID_AUTO, epp, CTLFLAG_RW, &eppOverride, 0, "EPP override, -1 keeps XCPM's");
+ SYSCTL_PROC(_debug_hybridpm, OID_AUTO, eet_off, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, eetHandler, "I", "1 = energy-efficient turbo off");
++SYSCTL_UINT(_debug_hybridpm, OID_AUTO, asus_hwp_writes, CTLFLAG_RD, &asusHwpWrites, 0, "Translated ASUS P-core requests");
++SYSCTL_UINT(_debug_hybridpm, OID_AUTO, asus_hwp_package_mode, CTLFLAG_RD, &asusHwpPackageMode, 0, "Effective package source selection");
++SYSCTL_UINT(_debug_hybridpm, OID_AUTO, asus_hwp_package_max, CTLFLAG_RD, &asusHwpPackageMax, 0, "Latest inherited package maximum");
+ SYSCTL_INT(_debug_hybridpm, OID_AUTO, route, CTLFLAG_RD, &route, 0, "0 not tried, 1 routed, 2 no symbol, 3 no match, 4 route failed");
+ SYSCTL_INT(_debug_hybridpm, OID_AUTO, enabled, CTLFLAG_RD, &enabled, 0, "1 = the request is converted");
+ SYSCTL_STRING(_debug_hybridpm, OID_AUTO, why, CTLFLAG_RD, why, sizeof(why), "state, or why it does nothing");
+@@ -346,11 +405,17 @@
+ 		sysctl_register_oid(&sysctl__debug_hybridpm_route);
+ 		sysctl_register_oid(&sysctl__debug_hybridpm_enabled);
+ 		sysctl_register_oid(&sysctl__debug_hybridpm_why);
++		asusPackageHwp = checkKernelArgument("-hpm-asus-package");
+ 		if (!cpuSupported()) {   // logged once; no route, no MSR access, no state sysctl
+ 			SYSLOG("hpm", "off: %s", why);
+ 			return;
+ 		}
+ 		sysctl_register_oid(&sysctl__debug_hybridpm_state);
++		if (asusPackageHwp && cpuModel == 0x9A) {
++			sysctl_register_oid(&sysctl__debug_hybridpm_asus_hwp_writes);
++			sysctl_register_oid(&sysctl__debug_hybridpm_asus_hwp_package_mode);
++			sysctl_register_oid(&sysctl__debug_hybridpm_asus_hwp_package_max);
++		}
+ 		lilu.onPatcherLoadForce([](void *, KernelPatcher &patcher) { processKernel(patcher); });
+ 	}
+ };
